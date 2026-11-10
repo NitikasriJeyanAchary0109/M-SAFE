@@ -15,6 +15,7 @@ import {
 } from '../services/alertEvaluator';
 
 import crypto from 'crypto';
+import { bufferQueue } from '../services/bufferQueue';
 
 const router = Router();
 
@@ -37,10 +38,10 @@ export const db = {
   helmet_status: [] as any[],
   alerts: localAlertsStore as any[],
   user_roles: [
-    { id: 'role-1', email: 'manager@msafe.mine', name: 'Operations Director Rao', role: 'mine_manager', assigned_zone: null, worker_id: null },
-    { id: 'role-2', email: 'safety@msafe.mine', name: 'Chief Safety Inspector Roy', role: 'safety_officer', assigned_zone: null, worker_id: null },
-    { id: 'role-3', email: 'incharge@msafe.mine', name: 'Shift In-Charge Meena', role: 'shift_incharge', assigned_zone: 'zone-c', worker_id: null },
-    { id: 'role-4', email: 'worker@msafe.mine', name: 'Deepika (Underground Miner)', role: 'mine_worker', assigned_zone: 'zone-c', worker_id: 'W001' },
+    { id: 'role-1', staff_id: 'MM001', email: 'manager@msafe.mine', name: 'Operations Director Rao', role: 'mine_manager', assigned_zone: null, worker_id: null, shift: 'General (09:00 - 18:00)', phone: '+91 98765 40001', dob: '1974-03-12', blood_group: 'O+', address: 'Colliery Officers Colony, Dhanbad', working_area: 'Surface Control Room' },
+    { id: 'role-2', staff_id: 'SO001', email: 'safety@msafe.mine', name: 'Chief Safety Inspector Roy', role: 'safety_officer', assigned_zone: null, worker_id: null, shift: 'General (09:00 - 18:00)', phone: '+91 98765 40002', dob: '1982-07-21', blood_group: 'B+', address: 'Safety Block Quarters, Dhanbad', working_area: 'All Zones' },
+    { id: 'role-3', staff_id: 'SI001', email: 'incharge@msafe.mine', name: 'Shift In-Charge Meena', role: 'shift_incharge', assigned_zone: 'zone-c', worker_id: null, shift: 'Shift A (06:00 - 14:00)', phone: '+91 98765 40003', dob: '1985-11-02', blood_group: 'A+', address: 'Mine Staff Colony, Dhanbad', working_area: 'Zone C' },
+    { id: 'role-4', staff_id: 'W001', email: 'worker@msafe.mine', name: 'Deepika (Underground Miner)', role: 'mine_worker', assigned_zone: 'zone-c', worker_id: 'W001', shift: 'Shift A (06:00 - 14:00)', phone: '+91 98765 40004', dob: '1995-05-18', blood_group: 'B-', address: 'Miners Row 14, Jharia', working_area: 'Zone C' },
   ] as any[],
 };
 
@@ -53,6 +54,28 @@ export const activeSosWorkers: Record<string, boolean> = {};
 
 // Helper to generate RFC 4122 compliant UUIDs
 const newId = () => crypto.randomUUID();
+
+// Telemetry write path: a failed Supabase insert is buffered and retried instead of lost.
+// A duplicate-key error (23505) means an earlier attempt actually landed, so it counts as sent.
+async function persistRow(table: string, row: Record<string, any>): Promise<void> {
+  if (!supabase) return;
+  try {
+    const { error } = await supabase.from(table).insert([row]);
+    if (error && error.code !== '23505') {
+      console.error(`❌ [Supabase] Insert error (${table}):`, error.message);
+      bufferQueue.enqueue(table, row);
+    }
+  } catch (err: any) {
+    console.error(`❌ [Supabase] Insert exception (${table}):`, err?.message || err);
+    bufferQueue.enqueue(table, row);
+  }
+}
+
+bufferQueue.startAutoRetry(async (item) => {
+  if (!supabase) return false;
+  const { error } = await supabase.from(item.endpoint).insert([item.payload]);
+  return !error || error.code === '23505';
+});
 
 // Seed initial baseline rows
 db.environment_readings.push(
@@ -263,19 +286,16 @@ router.post('/entry/ppe-scan', async (req: Request, res: Response): Promise<void
     if (db.ppe_entry_logs.length > 300) db.ppe_entry_logs.pop();
     latestPpeScanCache[worker_id] = ppeRow;
 
-    if (supabase) {
-      const { error } = await supabase.from('ppe_entry_logs').insert([{
-        id: rowId,
-        worker_id,
-        worker_name,
-        helmet,
-        vest,
-        gloves,
-        compliant,
-        timestamp: scanTime,
-      }]);
-      if (error) console.error('❌ [Supabase] Insert error:', error.message);
-    }
+    await persistRow('ppe_entry_logs', {
+      id: rowId,
+      worker_id,
+      worker_name,
+      helmet,
+      vest,
+      gloves,
+      compliant,
+      timestamp: scanTime,
+    });
 
     await evaluatePpeEntryAlerts({ worker_id, worker_name, helmet, vest, gloves, timestamp: scanTime }, compliant);
 
@@ -382,10 +402,7 @@ router.post('/sensors/environment', async (req: Request, res: Response): Promise
     if (db.environment_readings.length > 200) db.environment_readings.pop();
     latestEnvironmentCache[zone_id] = envRow;
 
-    if (supabase) {
-      const { error } = await supabase.from('environment_readings').insert([envRow]);
-      if (error) console.error('❌ [Supabase] Insert error:', error.message);
-    }
+    await persistRow('environment_readings', envRow);
 
     await evaluateEnvironmentAlerts(envRow);
 
@@ -473,10 +490,7 @@ router.post('/sensors/wearable', async (req: Request, res: Response): Promise<vo
       timestamp: readingTime,
     };
 
-    if (supabase) {
-      const { error } = await supabase.from('wearable_readings').insert([wearableRow]);
-      if (error) console.error('❌ [Supabase] Insert error:', error.message);
-    }
+    await persistRow('wearable_readings', wearableRow);
 
     await evaluateWearableAlerts({
       worker_id,
@@ -531,10 +545,7 @@ router.post('/sensors/helmet', async (req: Request, res: Response): Promise<void
     if (db.helmet_status.length > 200) db.helmet_status.pop();
     latestHelmetCache[worker_id] = helmetRow;
 
-    if (supabase) {
-      const { error } = await supabase.from('helmet_status').insert([helmetRow]);
-      if (error) console.error('❌ [Supabase] Insert error:', error.message);
-    }
+    await persistRow('helmet_status', helmetRow);
 
     await evaluateHelmetAlerts(helmetRow);
 
@@ -632,9 +643,7 @@ router.post('/lora/packet', async (req: Request, res: Response): Promise<void> =
         timestamp: readingTime,
       };
 
-      if (supabase) {
-        await supabase.from('wearable_readings').insert([wearableRow]);
-      }
+      await persistRow('wearable_readings', wearableRow);
 
       await evaluateWearableAlerts({
         worker_id,
@@ -679,9 +688,7 @@ router.post('/lora/packet', async (req: Request, res: Response): Promise<void> =
       if (db.environment_readings.length > 200) db.environment_readings.pop();
       latestEnvironmentCache[zone_id] = envRow;
 
-      if (supabase) {
-        await supabase.from('environment_readings').insert([envRow]);
-      }
+      await persistRow('environment_readings', envRow);
 
       await evaluateEnvironmentAlerts(envRow);
 
@@ -806,7 +813,7 @@ router.post('/sos/trigger', async (req: Request, res: Response): Promise<void> =
 
     activeSosWorkers[wid] = true;
 
-    const alertId = `SOS-${Date.now().toString().slice(-4)}`;
+    const alertId = newId();
     const alertItem = {
       id: alertId,
       worker_id: wid,
@@ -946,6 +953,11 @@ router.post('/workers', async (req: Request, res: Response): Promise<void> => {
       wearable_device_id,
       role,
       email,
+      dob,
+      blood_group,
+      address,
+      working_area,
+      designation,
     } = req.body;
 
     if (!name || !assigned_zone || !shift) {
@@ -978,14 +990,20 @@ router.post('/workers', async (req: Request, res: Response): Promise<void> => {
       wearable_device_id: wearable_device_id || `ESP32-${finalWorkerId}`,
       status: 'active',
       created_at: new Date().toISOString(),
+      dob: dob || '',
+      blood_group: blood_group || '',
+      address: address || '',
+      working_area: working_area || '',
+      designation: designation || '',
     };
 
     // Store in local DB
     db.workers.unshift(newWorker);
 
-    // Write to Supabase if configured
+    // Write to Supabase if configured (only columns that exist in schema.sql)
     if (supabase) {
-      const { error } = await supabase.from('workers').insert([newWorker]);
+      const { dob: _d, blood_group: _b, address: _a, working_area: _w, designation: _g, ...cloudRow } = newWorker;
+      const { error } = await supabase.from('workers').insert([cloudRow]);
       if (error) console.error('❌ [Supabase Workers Insert] Error:', error.message);
     }
 
@@ -1229,7 +1247,12 @@ router.get('/roles', (_req: Request, res: Response) => {
 // ==============================================================================
 
 router.get('/reports/summary', (req: Request, res: Response) => {
-  const { zone, shift } = req.query;
+  const { zone, shift, period } = req.query;
+
+  // daily = last 24h, weekly = 7 days, monthly = 30 days; anything else = all logs
+  const windowDays = period === 'daily' ? 1 : period === 'weekly' ? 7 : period === 'monthly' ? 30 : null;
+  const cutoffMs = windowDays ? Date.now() - windowDays * 24 * 3600 * 1000 : 0;
+  const ppeLogs = db.ppe_entry_logs.filter((p) => new Date(p.timestamp).getTime() >= cutoffMs);
 
   let filteredWorkers = db.workers;
   if (zone && zone !== 'all') {
@@ -1241,8 +1264,8 @@ router.get('/reports/summary', (req: Request, res: Response) => {
     );
   }
 
-  const totalScans = db.ppe_entry_logs.length;
-  const compliantScans = db.ppe_entry_logs.filter((p) => p.compliant).length;
+  const totalScans = ppeLogs.length;
+  const compliantScans = ppeLogs.filter((p) => p.compliant).length;
   const ppeComplianceRate = totalScans > 0 ? Math.round((compliantScans / totalScans) * 100) : 100;
 
   const criticalAlerts = db.alerts.filter((a) => a.severity === 'critical');
@@ -1293,6 +1316,7 @@ router.get('/reports/summary', (req: Request, res: Response) => {
     filter: {
       zone: zone || 'all',
       shift: shift || 'all',
+      period: period || 'all',
     },
     metrics: {
       total_registered_workers: db.workers.length,
@@ -1328,6 +1352,127 @@ router.post('/auth/register', (_req: Request, res: Response): void => {
     error:
       'Public self-service signup is disabled. Accounts must be provisioned by a Mine Manager or Safety Officer through the Manage Workers portal.',
   });
+});
+
+// ID-only login: the ID must belong to the chosen role (staff ID for officers/managers, worker ID for miners)
+const normId = (v: any) => String(v ?? '').trim().toUpperCase();
+
+export const profileOf = (role: string, id: string) => {
+  const nid = normId(id);
+
+  if (role === 'mine_worker') {
+    const w = db.workers.find((x) => normId(x.worker_id) === nid);
+    if (!w || (w.status || 'active') !== 'active') return null;
+    const acct = db.user_roles.find((r) => r.worker_id === w.worker_id);
+    return {
+      id: w.worker_id,
+      role,
+      name: w.name,
+      shift: w.shift,
+      phone: w.contact_number || acct?.phone || '',
+      dob: w.dob || acct?.dob || '',
+      blood_group: w.blood_group || acct?.blood_group || '',
+      address: w.address || acct?.address || '',
+      working_area: w.working_area || (w.assigned_zone ? w.assigned_zone.toUpperCase().replace('-', ' ') : ''),
+      designation: w.designation || '',
+      assigned_zone: w.assigned_zone,
+      rfid_tag: w.rfid_tag,
+    };
+  }
+
+  const r = db.user_roles.find((x) => x.role === role && normId(x.staff_id) === nid);
+  if (!r) return null;
+  return {
+    id: r.staff_id,
+    role,
+    name: r.name,
+    shift: r.shift || '',
+    phone: r.phone || '',
+    dob: r.dob || '',
+    blood_group: r.blood_group || '',
+    address: r.address || '',
+    working_area: r.working_area || '',
+    designation: r.designation || '',
+    assigned_zone: r.assigned_zone,
+  };
+};
+
+router.post('/auth/id-login', (req: Request, res: Response): void => {
+  const { role, id } = req.body || {};
+  const roles = ['mine_manager', 'safety_officer', 'shift_incharge', 'mine_worker'];
+
+  if (!roles.includes(role) || !String(id ?? '').trim()) {
+    res.status(400).json({ error: 'Role and ID are required.' });
+    return;
+  }
+
+  const profile = profileOf(role, id);
+  if (!profile) {
+    res.status(401).json({ error: 'ID not recognised for this role. Contact Admin for access.' });
+    return;
+  }
+
+  res.json({ success: true, user: profile });
+});
+
+router.get('/profile/:role/:id', (req: Request, res: Response): void => {
+  const profile = profileOf(String(req.params.role), String(req.params.id));
+  if (!profile) {
+    res.status(404).json({ error: 'Profile not found.' });
+    return;
+  }
+  res.json(profile);
+});
+
+// Staff directory (shift in-charge / safety officers) for manager and officer views
+router.get('/staff', (req: Request, res: Response) => {
+  const { role } = req.query;
+  const list = db.user_roles
+    .filter((r) => r.role !== 'mine_worker' && (!role || r.role === role))
+    .map((r) => profileOf(r.role, r.staff_id))
+    .filter(Boolean);
+  res.json({ count: list.length, staff: list });
+});
+
+// Create a shift in-charge or safety officer (managers create officers; officers create in-charges)
+router.post('/staff', (req: Request, res: Response): void => {
+  const { role, staff_id, name, phone, dob, blood_group, address, shift, working_area, email, designation } = req.body || {};
+
+  if (!['shift_incharge', 'safety_officer'].includes(role)) {
+    res.status(400).json({ error: 'role must be shift_incharge or safety_officer' });
+    return;
+  }
+  if (!String(staff_id ?? '').trim() || !String(name ?? '').trim()) {
+    res.status(400).json({ error: 'Missing required fields: staff_id, name' });
+    return;
+  }
+
+  const sid = String(staff_id).trim();
+  if (db.user_roles.some((r) => normId(r.staff_id) === normId(sid)) || db.workers.some((w) => normId(w.worker_id) === normId(sid))) {
+    res.status(409).json({ error: `ID '${sid}' already exists.` });
+    return;
+  }
+
+  const entry = {
+    id: newId(),
+    staff_id: sid,
+    email: email || `${sid.toLowerCase()}@msafe.mine`,
+    name: String(name).trim(),
+    role,
+    assigned_zone: null,
+    worker_id: null,
+    shift: shift || '',
+    phone: phone || '',
+    dob: dob || '',
+    blood_group: blood_group || '',
+    address: address || '',
+    working_area: working_area || '',
+    designation: designation || '',
+    created_at: new Date().toISOString(),
+  };
+  db.user_roles.push(entry);
+
+  res.status(201).json({ success: true, staff: profileOf(role, sid) });
 });
 
 // User Login Verification
@@ -1379,19 +1524,25 @@ router.post('/auth/login', async (req: Request, res: Response): Promise<void> =>
 
     // Local in-memory fallback
     const matched = db.user_roles.find((r) => r.email.toLowerCase() === email.toLowerCase());
-    if (matched) {
-      res.json({
-        success: true,
-        user: {
-          id: matched.user_id || matched.id,
-          email: matched.email,
-          name: matched.name,
-          role: matched.role,
-          assignedZone: matched.assigned_zone,
-          workerId: matched.worker_id,
-        },
+    if (!matched) {
+      res.status(401).json({
+        error:
+          'Invalid credentials — contact your Safety Officer/Mine Manager for account access',
       });
+      return;
     }
+
+    res.json({
+      success: true,
+      user: {
+        id: matched.user_id || matched.id,
+        email: matched.email,
+        name: matched.name,
+        role: matched.role,
+        assignedZone: matched.assigned_zone,
+        workerId: matched.worker_id,
+      },
+    });
   } catch (error: any) {
     console.error('❌ [Auth Login Error]:', error);
     res.status(500).json({

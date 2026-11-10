@@ -135,3 +135,52 @@ Checks real-time connectivity between edge server, cloud persistence (Supabase),
 Returns current aggregated state for active workers, zone environmental readings, and recent incident alerts.
 
 - **Endpoint:** `GET /api/readings/latest`
+
+---
+
+## 6. Chatbot (RAG and report generation)
+
+The chatbot answers only from the MineOS knowledge base (`backend/knowledge/*.md`) and from live database records that the signed-in role may see. Retrieval is BM25 keyword search. With `ANTHROPIC_API_KEY` set in `backend/.env` the answer is written by Claude (default `claude-opus-5-5`, override with `ANTHROPIC_MODEL`) and Claude can call a `generate_report` tool. Without a key the server runs in retrieval-only mode and quotes the records directly.
+
+### Ask a question or request a report
+- **Endpoint:** `POST /api/chat`
+
+```json
+{
+  "role": "safety_officer",
+  "user_id": "SO001",
+  "message": "generate the statutory PPE register for this month",
+  "history": [{ "from": "me", "text": "..." }, { "from": "bot", "text": "..." }]
+}
+```
+
+Response:
+
+```json
+{
+  "answer": "I generated the PPE Compliance Statutory Register ...",
+  "mode": "llm",
+  "sources": [{ "ref": "S1", "title": "PPE Entry and Compliance Procedure", "source": "document" }],
+  "report": { "id": "uuid", "title": "PPE Compliance Statutory Register", "type": "ppe_compliance_statutory", "period_label": "last 30 days", "scope": "All workers, all shifts" }
+}
+```
+
+`mode` is `llm` or `retrieval`; `report` is `null` unless a report was generated.
+
+### Download the report PDF
+- **Endpoint:** `GET /api/chat/reports/:id/pdf?role=<role>&user_id=<id>`
+- Only the user the report was generated for can download it.
+
+### Standard reports and who can generate them
+
+| Report type | Worker | Shift In Charge | Safety Officer | Mine Manager |
+|---|---|---|---|---|
+| `individual_compliance` | own record | workers on own shift | any worker | any worker |
+| `shift_safety_report` | no | own shift | any shift | any shift |
+| `ppe_compliance_statutory` | no | no | yes | yes |
+| `mine_operations_summary` | no | no | yes | yes |
+
+Periods: `daily` (24 hours), `weekly` (7 days), `monthly` (30 days), `all`. The role and ID in the request are not authenticated by a password (sign-in is ID only), so treat these checks as access scoping, not strong security.
+
+### Knowledge base
+Add `.md` files to `backend/knowledge/` and restart the backend. Files are split at `##` headings into passages. Worker, zone, alert and summary records from the database are indexed automatically on every request.

@@ -13,9 +13,10 @@
  * 2. On network re-establishment, buffered readings must be flushed in batch chronologically
  *    preserving their original ISO-8601 timestamps.
  * 
- * BACKEND QUEUE HANDLER (TODO):
- * This module provides an in-memory queue buffer abstraction for server-side
- * batch retries when downstream Supabase connectivity or cloud connections fluctuate.
+ * BACKEND QUEUE HANDLER:
+ * Rows whose Supabase insert fails are queued here (see persistRow in routes/ingestion.ts)
+ * and re-sent in chronological order by a background retry loop. The queue is in-memory,
+ * so it survives cloud outages but not a server restart.
  */
 
 export interface QueuedPayload {
@@ -26,10 +27,16 @@ export interface QueuedPayload {
   addedAt: number;
 }
 
+export type QueueSender = (item: QueuedPayload) => Promise<boolean>;
+
+const MAX_RETRIES = 5;
+const RETRY_INTERVAL_MS = 10_000;
+
 class IngestionBufferQueue {
   private queue: QueuedPayload[] = [];
   private maxQueueSize = 1000;
   private isFlushing = false;
+  private timer: NodeJS.Timeout | null = null;
 
   public enqueue(endpoint: string, payload: any): void {
     if (this.queue.length >= this.maxQueueSize) {
@@ -57,6 +64,52 @@ class IngestionBufferQueue {
     const items = [...this.queue];
     this.queue = [];
     return items;
+  }
+
+  /**
+   * Re-sends buffered items oldest-first. Items that still fail go back on the queue
+   * until MAX_RETRIES is reached, after which they are dropped with a warning.
+   */
+  public async retryAll(send: QueueSender): Promise<void> {
+    if (this.isFlushing || this.queue.length === 0) return;
+    this.isFlushing = true;
+
+    try {
+      const pending = this.flushAll();
+      const failed: QueuedPayload[] = [];
+
+      for (const item of pending) {
+        let ok = false;
+        try {
+          ok = await send(item);
+        } catch {
+          ok = false;
+        }
+
+        if (ok) continue;
+
+        item.retryCount += 1;
+        if (item.retryCount >= MAX_RETRIES) {
+          console.warn(`⚠️ [BufferQueue] Dropping ${item.id} for ${item.endpoint} after ${MAX_RETRIES} failed retries.`);
+        } else {
+          failed.push(item);
+        }
+      }
+
+      // Anything enqueued while flushing is newer, so put the failed (older) items first.
+      this.queue = [...failed, ...this.queue];
+      if (pending.length > failed.length) {
+        console.log(`✅ [BufferQueue] Synced ${pending.length - failed.length} buffered item(s). Remaining: ${this.queue.length}`);
+      }
+    } finally {
+      this.isFlushing = false;
+    }
+  }
+
+  public startAutoRetry(send: QueueSender): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => void this.retryAll(send), RETRY_INTERVAL_MS);
+    this.timer.unref();
   }
 }
 

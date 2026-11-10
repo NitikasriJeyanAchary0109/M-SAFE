@@ -6,6 +6,7 @@ import {
   AlertInsert,
 } from '../types/ingestion';
 import { supabase } from '../config/supabase';
+import { bufferQueue } from './bufferQueue';
 
 // In-memory fallback for local simulation and dev query inspection
 export const localAlertsStore: AlertInsert[] = [];
@@ -18,24 +19,25 @@ export async function evaluateAndInsertAlert(alert: AlertInsert): Promise<void> 
   console.log(`🔔 [ALERT ${alert.severity.toUpperCase()}] ${alert.message}`);
 
   if (supabase) {
+    const row = {
+      worker_id: alert.worker_id || null,
+      worker_name: alert.worker_name || null,
+      zone_id: alert.zone_id || null,
+      type: alert.type,
+      severity: alert.severity,
+      message: alert.message,
+      timestamp: alert.timestamp,
+      resolved: false,
+    };
     try {
-      const { error } = await supabase.from('alerts').insert([
-        {
-          worker_id: alert.worker_id || null,
-          worker_name: alert.worker_name || null,
-          zone_id: alert.zone_id || null,
-          type: alert.type,
-          severity: alert.severity,
-          message: alert.message,
-          timestamp: alert.timestamp,
-          resolved: false,
-        },
-      ]);
+      const { error } = await supabase.from('alerts').insert([row]);
       if (error) {
         console.error('❌ [Supabase] Error inserting alert:', error.message);
+        bufferQueue.enqueue('alerts', row);
       }
     } catch (err) {
       console.error('❌ [Supabase] Exception inserting alert:', err);
+      bufferQueue.enqueue('alerts', row);
     }
   }
 }

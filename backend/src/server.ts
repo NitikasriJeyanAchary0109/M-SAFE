@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import ingestionRoutes from './routes/ingestion';
+import chatRoutes from './routes/chat';
 import { isCloudConnected, supabase } from './config/supabase';
 import { bufferQueue } from './services/bufferQueue';
 
@@ -46,6 +47,7 @@ app.get('/api/health', (_req, res) => {
 
 // Mount Ingestion API Routes
 app.use('/api', ingestionRoutes);
+app.use('/api/chat', chatRoutes);
 
 // Root fallback
 app.get('/', (_req, res) => {
