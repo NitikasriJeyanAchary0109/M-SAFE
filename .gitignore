@@ -7,10 +7,19 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# Dependencies
+# Build & Dependencies
 node_modules
 dist
 dist-ssr
+target/
+build/
+.gradle/
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+*.apk
+*.aab
+*.ipa
 *.local
 
 # OS files
@@ -21,10 +30,11 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea
+*.iml
 
-# Environment files
+# Environment & Secrets
 .env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*
+!.env.example
+backend/.env
+!backend/.env.example
