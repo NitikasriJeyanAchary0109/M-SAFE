@@ -65,6 +65,9 @@ public class ChatController {
 
     @PostMapping("/chat")
     public ChatReply chat(@RequestBody ChatRequest req, @AuthenticationPrincipal MsafePrincipal viewer) {
+        if (!viewer.isStaff()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Chatbot is available only to Shift In-Charge, Safety Officer, and Mine Manager roles.");
+        }
         String text = req.message() != null ? req.message().trim() : "";
         if (text.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "message is required");
         if (text.length() > 1000) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "message is too long (max 1000 characters)");
@@ -98,6 +101,9 @@ public class ChatController {
 
     @GetMapping("/chat/reports/{id}/pdf")
     public ResponseEntity<byte[]> downloadChatPdf(@PathVariable String id, @AuthenticationPrincipal MsafePrincipal viewer) {
+        if (!viewer.isStaff()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Chatbot reports are restricted to supervisory roles.");
+        }
         StandardReportService.Report report = reportService.getForViewer(id, viewer);
         if (report == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Report not found or not yours. Generate it again.");
@@ -122,7 +128,10 @@ public class ChatController {
     }
 
     @GetMapping("/chat/status")
-    public Map<String, Object> status() {
+    public Map<String, Object> status(@AuthenticationPrincipal MsafePrincipal viewer) {
+        if (viewer == null || !viewer.isStaff()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Chatbot is restricted to supervisory roles.");
+        }
         return Map.of(
             "mode", geminiClient.isConfigured() ? "llm" : "retrieval",
             "provider", "google_gemini",

@@ -119,6 +119,12 @@ class MsafeRepository {
 
   Future<Map<String, dynamic>> createWorker(Map<String, dynamic> body) => _api.postJson('/api/workers', body);
 
+  Future<Map<String, dynamic>> updateWorkerStatus(String workerId, String status) =>
+      _api.patchJson('/api/workers/${Uri.encodeComponent(workerId)}/status', {'status': status});
+
+  Future<Map<String, dynamic>> resolveAllCriticalSos({String? workerId}) =>
+      _api.postJson('/api/sos/resolve', {'worker_id': ?workerId});
+
   Future<Map<String, dynamic>> createStaff(Map<String, dynamic> body) => _api.postJson('/api/staff', body);
 
   Future<Map<String, dynamic>> sendChat({

@@ -1,28 +1,29 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../../../data/repositories/auth_repository.dart';
 import '../../../data/repositories/msafe_repository.dart';
 import '../../../data/services/realtime_alert_service.dart';
 import '../../../domain/models.dart';
 import '../../core/achievement_badges.dart';
+import '../../core/dashboard_shell.dart';
+import '../../core/msafe_charts.dart';
 import '../../core/msafe_theme.dart';
-import '../../core/msafe_widgets.dart';
-import '../chatbot/chatbot_sheet.dart';
-import '../deliverables/alerts_logs_analytics_sheets.dart';
+import '../dashboard/standardized_views.dart';
 
 class WorkerDashboardPage extends StatefulWidget {
-  const WorkerDashboardPage({super.key});
+  const WorkerDashboardPage({super.key, this.initialTab = 0});
+  final int initialTab;
 
   @override
   State<WorkerDashboardPage> createState() => _WorkerDashboardPageState();
 }
 
 class _WorkerDashboardPageState extends State<WorkerDashboardPage> {
-  String _period = 'weekly';
+  late int _tab = widget.initialTab;
   Map<String, dynamic>? _live;
   Map<String, dynamic>? _summary;
+  List<ComplianceLogItem> _myLogs = [];
   List<Map<String, dynamic>> _notices = [];
   Timer? _timer;
 
@@ -30,7 +31,7 @@ class _WorkerDashboardPageState extends State<WorkerDashboardPage> {
   void initState() {
     super.initState();
     _load();
-    _timer = Timer.periodic(const Duration(seconds: 4), (_) => _load());
+    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _load());
     context.read<RealtimeAlertService>().onWorkerEvent = _load;
   }
 
@@ -48,13 +49,15 @@ class _WorkerDashboardPageState extends State<WorkerDashboardPage> {
       final results = await Future.wait([
         repo.getLatestReadings(),
         repo.getWorkerStatusSummary(user.id),
+        repo.getComplianceLogs(workerId: user.id),
         repo.getMyNotifications(),
       ]);
       if (!mounted) return;
       setState(() {
         _live = results[0] as Map<String, dynamic>;
         _summary = results[1] as Map<String, dynamic>;
-        _notices = results[2] as List<Map<String, dynamic>>;
+        _myLogs = results[2] as List<ComplianceLogItem>;
+        _notices = results[3] as List<Map<String, dynamic>>;
       });
     } catch (_) {}
   }
@@ -65,7 +68,7 @@ class _WorkerDashboardPageState extends State<WorkerDashboardPage> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(
           backgroundColor: MsafeColors.criticalRed,
-          content: Text(online ? 'SOS distress alert broadcast to supervisors!' : 'Offline: SOS queued for immediate sync'),
+          content: Text(online ? 'SOS distress alert sent to Shift In-Charge & Control Room!' : 'Offline: SOS queued for immediate sync'),
         ));
         _load();
       }
@@ -76,355 +79,297 @@ class _WorkerDashboardPageState extends State<WorkerDashboardPage> {
 
   @override
   Widget build(BuildContext context) {
-    final auth = context.watch<AuthRepository>();
-    final me = auth.user!;
+    final me = context.watch<AuthRepository>().user!;
+    final tabs = [
+      const MsafeNavTab(label: 'Safety Overview', icon: Icons.shield_outlined),
+      const MsafeNavTab(label: 'My Entry Logs', icon: Icons.fact_check_outlined),
+      MsafeNavTab(label: 'Alerts & Notices', icon: Icons.notifications_active_outlined, badgeCount: _notices.length),
+      const MsafeNavTab(label: 'Reports & Profile', icon: Icons.badge_outlined),
+    ];
+
+    return MsafeDashboardShell(
+      title: 'Personal Safety & Compliance',
+      subtitle: '${me.name} (${me.id}) · ${me.shift} · ${(me.assignedZone ?? "").toUpperCase()}',
+      tabs: tabs,
+      selectedIndex: _tab,
+      onSelectTab: (i) => setState(() => _tab = i),
+      headerActions: [
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: ElevatedButton.icon(
+            onPressed: () => _triggerSos(me),
+            icon: const Icon(Icons.sos, size: 16),
+            label: const Text('SOS', style: TextStyle(fontWeight: FontWeight.bold)),
+            style: ElevatedButton.styleFrom(backgroundColor: MsafeColors.criticalRed, foregroundColor: Colors.white),
+          ),
+        ),
+      ],
+      body: switch (_tab) {
+        0 => _buildOverview(me),
+        1 => ComplianceLogsView(workerIdFilter: me.id),
+        2 => Column(
+            children: [
+              _noticesPanel(),
+              const SizedBox(height: 14),
+              const AlertsWorkspaceView(),
+            ],
+          ),
+        _ => _buildReportsAndProfile(me),
+      },
+    );
+  }
+
+  Widget _buildOverview(UserProfile me) {
     final wearable = (_live?['wearables'] as Map?)?[me.id] as Map?;
     final helmet = (_live?['helmets'] as Map?)?[me.id] as Map?;
     final fall = (wearable?['mpu6050'] as Map?)?['fall_detected'] == true;
     final sos = wearable?['sos_triggered'] == true;
     final helmetWorn = helmet?['helmet_worn'] != false;
 
-    final attSummary = _summary?['attendance_summary'] as Map?;
-    final ppeSummary = _summary?['ppe_compliance_record'] as Map?;
-    final present = attSummary?['days_present']?.toString() ?? '–';
-    final absent = attSummary?['days_absent']?.toString() ?? '–';
-    final nonComp = ppeSummary?['non_compliance_days']?.toString() ?? '–';
+    final attToday = _summary?['attendance_today'] as Map?;
+    final attSum = _summary?['attendance_summary'] as Map?;
+    final ppeRec = _summary?['ppe_compliance_record'] as Map?;
+    final health = _summary?['health'] as Map?;
 
+    final present = (attSum?['days_present'] as num?)?.toInt() ?? 0;
+    final absent = (attSum?['days_absent'] as num?)?.toInt() ?? 0;
+    final nonComp = (ppeRec?['non_compliance_days'] as num?)?.toInt() ?? 0;
     final badges = (_summary?['achievements'] as List? ?? [])
         .map((e) => AchievementBadge.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList();
 
-    final initials = me.name.split(RegExp(r'\s+')).where((e) => e.isNotEmpty).take(2).map((e) => e[0].toUpperCase()).join();
+    final latestScan = _myLogs.isNotEmpty ? _myLogs.first : null;
 
-    return MsafeScreenShell(
-      dark: true,
-      floatingActionButton: const ChatbotFab(),
-      child: Column(
-        children: [
-          GestureDetector(
-            onTap: () => context.go('/worker/profile'),
-            child: BrandHeader(title: me.name.toUpperCase()),
+    return Column(
+      children: [
+        KpiGrid(
+          cards: [
+            KpiCard(
+              label: 'Gate Clearance Today',
+              value: attToday?['marked'] == true ? 'CLEARED' : 'PENDING',
+              caption: attToday?['marked'] == true
+                  ? '${attToday?['gate'] ?? "Turnstile"} · ${attToday?['entry_time'] ?? ""}'
+                  : 'Complete turnstile PPE scan',
+              icon: Icons.verified_user_outlined,
+              accent: attToday?['marked'] == true ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber,
+            ),
+            KpiCard(
+              label: 'Attendance Cycle',
+              value: '$present Days',
+              caption: '$absent absent in 30d cycle',
+              icon: Icons.calendar_today_outlined,
+              accent: MsafeColors.cyanAccent,
+            ),
+            KpiCard(
+              label: 'PPE Standing',
+              value: (ppeRec?['status'] ?? 'Good Standing').toString(),
+              caption: '$nonComp non-compliance day(s)',
+              icon: Icons.construction_outlined,
+              accent: nonComp == 0 ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber,
+            ),
+            KpiCard(
+              label: 'Personal Safety State',
+              value: (health?['status'] ?? 'NORMAL').toString() == 'NORMAL' ? 'NORMAL' : 'ALERT',
+              caption: helmet == null ? 'Helmet sensor standby' : (helmetWorn ? 'Helmet worn · Vitals clear' : 'HELMET REMOVED'),
+              icon: Icons.health_and_safety_outlined,
+              accent: (sos || fall || !helmetWorn) ? MsafeColors.criticalRed : MsafeColors.presentGreen,
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        ResponsiveTwoColumn(
+          left: SectionPanel(
+            title: 'Latest 7-Point Gate PPE Check',
+            subtitle: latestScan != null
+                ? '${latestScan.gateId ?? "Turnstile"} · ${latestScan.geoLocation ?? ""}'
+                : 'No gate scans recorded yet',
+            child: latestScan == null
+                ? const Text('Scan at shaft portal to verify PPE compliance.', style: TextStyle(color: Colors.white60))
+                : Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      PpeStatusBadgesRow(log: latestScan),
+                      const SizedBox(height: 12),
+                      Text('Timestamp: ${latestScan.timestamp}', style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                      if (latestScan.gpsLat != null && latestScan.gpsLng != null)
+                        Text('GPS Coordinates: ${latestScan.gpsLat!.toStringAsFixed(4)}, ${latestScan.gpsLng!.toStringAsFixed(4)}',
+                            style: const TextStyle(color: MsafeColors.cyanAccent, fontSize: 12)),
+                    ],
+                  ),
           ),
-          const SizedBox(height: 12),
-          GlassCard(
-            radius: 40,
-            padding: const EdgeInsets.all(16),
+          right: SectionPanel(
+            title: 'Wearable & Helmet Telemetry',
+            subtitle: 'Live ESP32 + In-Helmet status',
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    _vitalTile('Heart Rate', wearable != null ? '${wearable['heart_rate']} bpm' : '–', Colors.white),
+                    _vitalTile('SpO2', wearable != null ? '${wearable['spo2']}%' : '–', MsafeColors.cyanAccent),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    _vitalTile('Fall Sensor', wearable == null ? '–' : (fall ? 'IMPACT' : 'Normal'), fall ? MsafeColors.criticalRed : MsafeColors.presentGreen),
+                    _vitalTile('Helmet Wear', helmet == null ? '–' : (helmetWorn ? 'Worn' : 'Removed'), helmetWorn ? MsafeColors.presentGreen : MsafeColors.criticalRed),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        ResponsiveTwoColumn(
+          left: SectionPanel(
+            title: 'Attendance & Compliance Ratio',
+            subtitle: 'Rolling 30-day breakdown',
             child: Row(
               children: [
-                GestureDetector(
-                  onTap: () => context.go('/worker/profile'),
-                  child: Container(
-                    width: 132,
-                    height: 142,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(36)),
-                    child: Text(initials, style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold, color: MsafeColors.cardTeal)),
-                  ),
-                ),
-                const SizedBox(width: 14),
+                AttendanceDonutChart(present: present, absent: absent, nonCompliance: nonComp),
+                const SizedBox(width: 18),
                 Expanded(
                   child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      ValueBox(label: 'Worker ID', value: me.id),
-                      const SizedBox(height: 10),
-                      ValueBox(label: 'Shift', value: me.shift),
+                      _rowStat(MsafeColors.presentGreen, 'Present Days', '$present'),
+                      const SizedBox(height: 8),
+                      _rowStat(MsafeColors.absentRed, 'Absent Days', '$absent'),
+                      const SizedBox(height: 8),
+                      _rowStat(MsafeColors.nonComplianceAmber, 'PPE Non-Compliance Days', '$nonComp'),
                     ],
                   ),
                 ),
               ],
             ),
           ),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 40,
-            padding: const EdgeInsets.all(18),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    _vitalCell('Heart Rate', wearable != null ? '${wearable['heart_rate']} bpm' : '–'),
-                    _vitalCell('SPO2', wearable != null ? '${wearable['spo2']}%' : '–'),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                Row(
-                  children: [
-                    _statusCell('FALL DETECTION', wearable == null ? '–' : (fall ? 'ALERT' : 'normal'), fall),
-                    _statusCell('SOS ALERT', wearable == null ? '–' : (sos ? 'ALERT' : 'normal'), sos),
-                  ],
-                ),
-                const SizedBox(height: 16),
-                const Text('Helmet Status', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-                Text(
-                  helmet == null ? '–' : (helmetWorn ? 'Worn' : 'Removed'),
-                  style: TextStyle(color: helmet != null && !helmetWorn ? MsafeColors.alertCoral : Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    MsafePill(label: 'Alerts', active: true, onTap: () => openAlertsSheet(context)),
-                    MsafePill(label: 'Entry Logs', active: true, onTap: () => openComplianceLogsSheet(context)),
-                    ElevatedButton.icon(
-                      onPressed: () => _triggerSos(me),
-                      icon: const Icon(Icons.sos, size: 16),
-                      label: const Text('SOS', style: TextStyle(fontWeight: FontWeight.bold)),
-                      style: ElevatedButton.styleFrom(backgroundColor: MsafeColors.criticalRed, foregroundColor: Colors.white, shape: const StadiumBorder()),
-                    ),
-                  ],
-                ),
-              ],
+          right: SectionPanel(
+            title: 'Safety Achievements',
+            subtitle: 'Earned automatically from verified compliant shifts',
+            child: Wrap(
+              spacing: 12,
+              runSpacing: 12,
+              children: badges.map((b) => AchievementBadgeTile(badge: b, size: 64)).toList(),
             ),
           ),
-          if (_notices.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            GlassCard(
-              radius: 28,
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(_notices.first['title']?.toString() ?? 'Supervisor Notice', style: const TextStyle(color: MsafeColors.yellow, fontWeight: FontWeight.bold, fontSize: 14)),
-                  const SizedBox(height: 4),
-                  Text(_notices.first['message']?.toString() ?? '', style: const TextStyle(color: Colors.white, fontSize: 13)),
-                ],
-              ),
-            ),
-          ],
-          const SizedBox(height: 14),
-          ReportSearchCard(
-            onGenerate: (q) => context.read<MsafeRepository>().generateWorkerCsvReport(q, _period, onlyWorkerId: me.id),
-          ),
-          const SizedBox(height: 14),
-          SummaryPanel(
-            present: present,
-            absent: absent,
-            nonCompliance: nonComp,
-            period: _period,
-            onPeriod: (p) => setState(() => _period = p),
-            onGenerateCsv: () => context.read<MsafeRepository>().generateWorkerCsvReport(me.id, _period, onlyWorkerId: me.id),
-            onGeneratePdf: () async {
-              final msg = await context.read<MsafeRepository>().downloadStandardPdf(type: 'individual_compliance', period: _period, workerId: me.id);
-              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-            },
-          ),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 32,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                const MsafePill(label: 'Achievements', active: true, onTap: null, fontSize: 16),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 16,
-                  runSpacing: 14,
-                  alignment: WrapAlignment.center,
-                  children: (badges.isNotEmpty
-                          ? badges
-                          : const [
-                              AchievementBadge(kind: 'attendance', label: 'Perfect attendance', unlocked: true, reason: 'Compliant shift attendance'),
-                              AchievementBadge(kind: 'warning', label: 'Hazard spotter', unlocked: true, reason: 'Zero unresolved flags'),
-                              AchievementBadge(kind: 'drop', label: 'Zero incidents', unlocked: true, reason: 'Zero PPE violations'),
-                              AchievementBadge(kind: 'shield', label: 'Safety champion', unlocked: true, reason: 'Good compliance standing'),
-                              AchievementBadge(kind: 'rise', label: 'Streak climber', unlocked: true, reason: 'Safe streak active'),
-                              AchievementBadge(kind: 'helmet', label: 'Full PPE', unlocked: true, reason: 'Latest scan verified'),
-                            ])
-                      .map((b) => AchievementBadgeTile(badge: b))
-                      .toList(),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              TextButton(
-                onPressed: () => context.go('/worker/profile'),
-                child: const Text('Profile', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, decoration: TextDecoration.underline, decorationColor: Colors.white)),
-              ),
-              TextButton(
-                onPressed: () async {
-                  await context.read<AuthRepository>().logout();
-                  if (context.mounted) context.go('/roles');
-                },
-                child: const Text('Log out', style: TextStyle(color: Colors.white70, decoration: TextDecoration.underline, decorationColor: Colors.white70)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _vitalCell(String label, String value) {
-    return Expanded(
-      child: Column(
-        children: [
-          Text(label, style: const TextStyle(color: Colors.white, fontSize: 15)),
-          Text(value, style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w500)),
-        ],
-      ),
-    );
-  }
-
-  Widget _statusCell(String label, String value, bool alert) {
-    return Expanded(
-      child: Column(
-        children: [
-          Text(label, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
-          Text(value, style: TextStyle(color: alert ? MsafeColors.alertCoral : Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
-        ],
-      ),
-    );
-  }
-}
-
-class WorkerProfilePage extends StatefulWidget {
-  const WorkerProfilePage({super.key});
-
-  @override
-  State<WorkerProfilePage> createState() => _WorkerProfilePageState();
-}
-
-class _WorkerProfilePageState extends State<WorkerProfilePage> {
-  Map<String, dynamic>? _summary;
-
-  @override
-  void initState() {
-    super.initState();
-    final me = context.read<AuthRepository>().user;
-    if (me != null) {
-      context.read<MsafeRepository>().getWorkerStatusSummary(me.id).then((res) {
-        if (mounted) setState(() => _summary = res);
-      }).catchError((_) {});
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final me = context.watch<AuthRepository>().user!;
-    final att = _summary?['attendance_summary'] as Map?;
-    final ppe = _summary?['ppe_compliance_record'] as Map?;
-    final present = (att?['days_present'] as num?)?.toInt() ?? 0;
-    final absent = (att?['days_absent'] as num?)?.toInt() ?? 0;
-    final nonComp = (ppe?['non_compliance_days'] as num?)?.toInt() ?? 0;
-    final badges = (_summary?['achievements'] as List? ?? [])
-        .map((e) => AchievementBadge.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
-
-    return MsafeScreenShell(
-      dark: false,
-      floatingActionButton: const ChatbotFab(),
-      child: Column(
-        children: [
-          StaffHeader(name: me.name),
-          const SizedBox(height: 16),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Worker ID', value: me.id)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Shift', value: me.shift)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'DOB', value: me.dob)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Phone Number', value: me.phone)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Blood Group', value: me.bloodGroup)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Working Area', value: me.workingArea)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                ValueBox(label: 'Address', value: me.address),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    DonutChart(present: present, absent: absent, nonCompliance: nonComp),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text('Performance Analytics', style: TextStyle(color: Colors.white, fontSize: 14)),
-                          const SizedBox(height: 8),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              _miniStat('Present', '$present', MsafeColors.presentGreen),
-                              _miniStat('Absent', '$absent', const Color(0xFFFFB0B0)),
-                              _miniStat('Non-Compl.', '$nonComp', MsafeColors.yellowSoft),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                const MsafePill(label: 'Achievements', active: true, onTap: null),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 14,
-                  runSpacing: 12,
-                  alignment: WrapAlignment.center,
-                  children: badges.map((b) => AchievementBadgeTile(badge: b, size: 68)).toList(),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              TextButton(
-                onPressed: () => context.go('/worker'),
-                child: const Text('Dashboard', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold, decoration: TextDecoration.underline)),
-              ),
-              TextButton(
-                onPressed: () async {
-                  await context.read<AuthRepository>().logout();
-                  if (context.mounted) context.go('/roles');
-                },
-                child: const Text('Log out', style: TextStyle(color: Colors.black87, decoration: TextDecoration.underline)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _miniStat(String label, String value, Color color) {
-    return Column(
-      children: [
-        Text(label, style: const TextStyle(color: Colors.white, fontSize: 10.5, fontWeight: FontWeight.bold)),
-        Text(value, style: TextStyle(color: color, fontSize: 20, fontWeight: FontWeight.bold)),
+        ),
       ],
     );
   }
+
+  Widget _noticesPanel() {
+    return SectionPanel(
+      title: 'Supervisor Commendations & Advisories',
+      subtitle: 'Messages issued by your Shift In-Charge or Safety Officer',
+      child: _notices.isEmpty
+          ? const Text('No supervisor notices on record.', style: TextStyle(color: Colors.white60))
+          : Column(
+              children: _notices.map((n) {
+                final isCmd = n['type'] == 'COMMENDATION';
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: MsafeColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: (isCmd ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber).withValues(alpha: 0.45)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(isCmd ? Icons.workspace_premium : Icons.warning_amber_rounded, color: isCmd ? MsafeColors.yellow : MsafeColors.nonComplianceAmber),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(n['title']?.toString() ?? '', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13.5)),
+                            Text(n['message']?.toString() ?? '', style: const TextStyle(color: Colors.white70, fontSize: 12.5)),
+                            Text('Issued by ${n['issued_by'] ?? "Supervisor"}', style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }).toList(),
+            ),
+    );
+  }
+
+  Widget _buildReportsAndProfile(UserProfile me) {
+    return Column(
+      children: [
+        SectionPanel(
+          title: 'Worker Profile & Assigned Hardware',
+          subtitle: 'Registered personnel record',
+          child: Wrap(
+            spacing: 16,
+            runSpacing: 10,
+            children: [
+              _profileField('Worker ID', me.id),
+              _profileField('RFID Tag', me.rfidTag ?? '-'),
+              _profileField('Shift', me.shift),
+              _profileField('Working Zone', me.workingArea),
+              _profileField('Phone', me.phone),
+              _profileField('DOB', me.dob),
+              _profileField('Blood Group', me.bloodGroup),
+              _profileField('Address', me.address),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        const ReportsWorkspaceView(),
+      ],
+    );
+  }
+
+  Widget _profileField(String label, String val) {
+    return SizedBox(
+      width: 240,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(label, style: const TextStyle(color: Colors.white54, fontSize: 11.5)),
+          const SizedBox(height: 2),
+          Text(val.isEmpty ? '—' : val, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 13.5)),
+        ],
+      ),
+    );
+  }
+
+  Widget _vitalTile(String label, String value, Color color) {
+    return Expanded(
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(color: MsafeColors.surfaceElevated, borderRadius: BorderRadius.circular(12)),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label, style: const TextStyle(color: Colors.white60, fontSize: 11.5)),
+            const SizedBox(height: 4),
+            Text(value, style: TextStyle(color: color, fontSize: 18, fontWeight: FontWeight.bold)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _rowStat(Color dot, String label, String val) {
+    return Row(
+      children: [
+        Container(width: 9, height: 9, decoration: BoxDecoration(color: dot, shape: BoxShape.circle)),
+        const SizedBox(width: 8),
+        Expanded(child: Text(label, style: const TextStyle(color: Colors.white70, fontSize: 13))),
+        Text(val, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
+      ],
+    );
+  }
+}
+
+class WorkerProfilePage extends StatelessWidget {
+  const WorkerProfilePage({super.key});
+
+  @override
+  Widget build(BuildContext context) => const WorkerDashboardPage(initialTab: 3);
 }
