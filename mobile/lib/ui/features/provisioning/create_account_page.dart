@@ -248,6 +248,7 @@ class _CreateAccountPageState extends State<CreateAccountPage> {
             child: DropdownButton<String>(
               value: value,
               isExpanded: true,
+              dropdownColor: MsafeColors.inputWhite,
               items: items,
               onChanged: onChanged,
               style: const TextStyle(fontSize: 14, color: MsafeColors.inputText),

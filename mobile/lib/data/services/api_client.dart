@@ -14,9 +14,12 @@ class ApiException implements Exception {
 }
 
 class ApiClient {
-  ApiClient({String? baseUrl}) : baseUrl = baseUrl ?? _resolveDefaultBaseUrl();
+  ApiClient({String? baseUrl, http.Client? client})
+      : baseUrl = baseUrl ?? _resolveDefaultBaseUrl(),
+        _client = client ?? http.Client();
 
   final String baseUrl;
+  final http.Client _client;
   String? _token;
 
   static String _resolveDefaultBaseUrl() {
@@ -50,7 +53,7 @@ class ApiClient {
 
   Future<Map<String, dynamic>> getJson(String path, {Duration timeout = const Duration(seconds: 6)}) async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl$path'), headers: _headers()).timeout(timeout);
+      final res = await _client.get(Uri.parse('$baseUrl$path'), headers: _headers()).timeout(timeout);
       return _decodeObject(res);
     } on ApiException {
       rethrow;
@@ -65,7 +68,7 @@ class ApiClient {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     try {
-      final res = await http
+      final res = await _client
           .post(Uri.parse('$baseUrl$path'), headers: _headers(jsonBody: true), body: jsonEncode(body))
           .timeout(timeout);
       return _decodeObject(res);
@@ -82,7 +85,7 @@ class ApiClient {
     Duration timeout = const Duration(seconds: 8),
   }) async {
     try {
-      final res = await http
+      final res = await _client
           .patch(Uri.parse('$baseUrl$path'), headers: _headers(jsonBody: true), body: jsonEncode(body))
           .timeout(timeout);
       return _decodeObject(res);
@@ -95,7 +98,7 @@ class ApiClient {
 
   Future<Uint8List> getBytes(String path, {Duration timeout = const Duration(seconds: 20)}) async {
     try {
-      final res = await http.get(Uri.parse('$baseUrl$path'), headers: _headers()).timeout(timeout);
+      final res = await _client.get(Uri.parse('$baseUrl$path'), headers: _headers()).timeout(timeout);
       if (res.statusCode < 200 || res.statusCode >= 300) {
         String msg = 'Download failed (${res.statusCode})';
         try {

@@ -1,26 +1,28 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:go_router/go_router.dart';
 import 'package:provider/provider.dart';
 import '../../../data/repositories/auth_repository.dart';
 import '../../../data/repositories/msafe_repository.dart';
+import '../../../data/services/realtime_alert_service.dart';
 import '../../../domain/models.dart';
+import '../../core/dashboard_shell.dart';
+import '../../core/msafe_charts.dart';
 import '../../core/msafe_theme.dart';
-import '../../core/msafe_widgets.dart';
-import '../chatbot/chatbot_sheet.dart';
-import '../deliverables/alerts_logs_analytics_sheets.dart';
+import '../dashboard/standardized_views.dart';
 
 class StaffHomePage extends StatefulWidget {
-  const StaffHomePage({super.key});
+  const StaffHomePage({super.key, this.initialTab = 0});
+  final int initialTab;
 
   @override
   State<StaffHomePage> createState() => _StaffHomePageState();
 }
 
 class _StaffHomePageState extends State<StaffHomePage> {
-  String _period = 'weekly';
-  bool _onDuty = true;
-  Map<String, dynamic>? _teamSummary;
+  late int _tab = widget.initialTab;
+  String _period = 'monthly';
+  Map<String, dynamic>? _summary;
+  Map<String, dynamic>? _analytics;
   Timer? _timer;
 
   @override
@@ -37,399 +39,195 @@ class _StaffHomePageState extends State<StaffHomePage> {
   }
 
   Future<void> _load() async {
+    final repo = context.read<MsafeRepository>();
     try {
-      final res = await context.read<MsafeRepository>().getTeamSummary(_period);
-      if (mounted) setState(() => _teamSummary = res);
+      final results = await Future.wait([
+        repo.getTeamSummary(_period),
+        repo.getAnalytics(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _summary = results[0];
+        _analytics = results[1];
+      });
     } catch (_) {}
   }
 
   @override
   Widget build(BuildContext context) {
     final me = context.watch<AuthRepository>().user!;
+    final realtime = context.watch<RealtimeAlertService>();
+    final openAlerts = realtime.liveAlerts.where((a) => !a.resolved).length;
     final isSafety = me.role == MsafeRole.safetyOfficer;
-    final metrics = _teamSummary?['metrics'] as Map?;
-    final active = metrics?['active_workers_on_duty']?.toString() ?? '–';
-    final total = (metrics?['total_registered_workers'] as num?)?.toInt();
-    final activeInt = (metrics?['active_workers_on_duty'] as num?)?.toInt();
-    final absent = (total != null && activeInt != null) ? '${total - activeInt}' : '–';
-    final nonComp = metrics?['non_compliant_scans']?.toString() ?? '–';
+    final isManager = me.role == MsafeRole.mineManager;
 
-    return MsafeScreenShell(
-      dark: false,
-      floatingActionButton: const ChatbotFab(),
-      child: Column(
-        children: [
-          StaffHeader(name: me.name, onAvatarTap: () => context.go('${me.role.homeRoute}/profile')),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
+    final tabs = [
+      const MsafeNavTab(label: 'Overview', icon: Icons.dashboard_outlined),
+      MsafeNavTab(label: 'Alerts', icon: Icons.warning_amber_rounded, badgeCount: openAlerts),
+      const MsafeNavTab(label: 'Entry Logs', icon: Icons.fact_check_outlined),
+      const MsafeNavTab(label: 'Risk & Champions', icon: Icons.analytics_outlined),
+      if (isSafety || isManager) const MsafeNavTab(label: 'Workforce', icon: Icons.groups_outlined),
+      const MsafeNavTab(label: 'Reports', icon: Icons.description_outlined),
+    ];
+
+    final clampedTab = _tab.clamp(0, tabs.length - 1);
+
+    return MsafeDashboardShell(
+      title: switch (me.role) {
+        MsafeRole.shiftIncharge => 'Shift In-Charge Command',
+        MsafeRole.safetyOfficer => 'Safety Officer Compliance Console',
+        MsafeRole.mineManager => 'Mine Manager Executive Operations',
+        MsafeRole.mineWorker => 'Worker Portal',
+      },
+      subtitle: '${me.name} (${me.id}) · ${me.shift.isEmpty ? "All Shifts" : me.shift}${me.assignedZone != null ? " · ${me.assignedZone!.toUpperCase()}" : ""}',
+      tabs: tabs,
+      selectedIndex: clampedTab,
+      onSelectTab: (i) => setState(() => _tab = i),
+      headerActions: [
+        DropdownButtonHideUnderline(
+          child: DropdownButton<String>(
+            value: _period,
+            dropdownColor: MsafeColors.surfaceDark,
+            style: const TextStyle(color: MsafeColors.yellow, fontWeight: FontWeight.bold, fontSize: 12.5),
+            items: const [
+              DropdownMenuItem(value: 'daily', child: Text('Daily (24h)')),
+              DropdownMenuItem(value: 'weekly', child: Text('Weekly (7d)')),
+              DropdownMenuItem(value: 'monthly', child: Text('Monthly (30d)')),
+              DropdownMenuItem(value: 'all', child: Text('All Records')),
+            ],
+            onChanged: (v) {
+              if (v != null) {
+                setState(() => _period = v);
+                _load();
+              }
+            },
+          ),
+        ),
+        IconButton(
+          tooltip: 'Refresh dashboard',
+          onPressed: _load,
+          icon: const Icon(Icons.refresh_rounded, color: Colors.white70),
+        ),
+      ],
+      body: _buildTabBody(clampedTab, me),
+    );
+  }
+
+  Widget _buildTabBody(int tabIndex, UserProfile me) {
+    final isSupervisor = me.role.isOfficerOrManager;
+    if (tabIndex == 0) return _buildOverview(me);
+    if (tabIndex == 1) return const AlertsWorkspaceView();
+    if (tabIndex == 2) return const ComplianceLogsView();
+    if (tabIndex == 3) return const RiskAndChampionsView();
+    if (isSupervisor && tabIndex == 4) return const WorkforceDirectoryView();
+    return const ReportsWorkspaceView();
+  }
+
+  Widget _buildOverview(UserProfile me) {
+    final metrics = _summary?['metrics'] as Map? ?? {};
+    final analyticsSummary = _analytics?['summary'] as Map? ?? {};
+    final ppeItems = (_summary?['ppe_item_breakdown'] as List? ?? []).cast<Map<String, dynamic>>();
+    final dailyTrend = (_summary?['daily_trend'] as List? ?? []).cast<Map<String, dynamic>>();
+    final allZones = (_summary?['zone_breakdown'] as List? ?? []).cast<Map<String, dynamic>>();
+    final visibleZones = (me.role == MsafeRole.shiftIncharge && me.assignedZone != null)
+        ? allZones.where((z) => z['zone_id'] == me.assignedZone).toList()
+        : allZones;
+
+    final rate = (metrics['ppe_compliance_rate'] as num?)?.toInt() ?? 100;
+    final compliant = (metrics['compliant_scans'] as num?)?.toInt() ?? 0;
+    final nonCompliant = (metrics['non_compliant_scans'] as num?)?.toInt() ?? 0;
+    final activeWorkers = (metrics['active_workers_on_duty'] as num?)?.toInt() ?? 0;
+    final totalWorkers = (metrics['total_registered_workers'] as num?)?.toInt() ?? 0;
+    final unresolvedAlerts = (metrics['unresolved_distress_count'] as num?)?.toInt() ?? 0;
+    final criticalAlerts = (metrics['critical_incidents_count'] as num?)?.toInt() ?? 0;
+    final repeatOffenders = (analyticsSummary['repeat_offenders_count'] as num?)?.toInt() ?? 0;
+    final champions = (analyticsSummary['safety_champions_count'] as num?)?.toInt() ?? 0;
+    final avgRisk = (analyticsSummary['average_mine_risk_score'] as num?)?.toInt() ?? 0;
+
+    final kpis = switch (me.role) {
+      MsafeRole.shiftIncharge => [
+          KpiCard(label: 'Shift Crew On Duty', value: '$activeWorkers / $totalWorkers', caption: me.shift, icon: Icons.groups_outlined, accent: MsafeColors.cyanAccent),
+          KpiCard(label: 'Shift PPE Compliance', value: '$rate%', caption: '$compliant cleared · $nonCompliant denied', icon: Icons.verified_outlined, accent: rate >= 85 ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber),
+          KpiCard(label: 'Open Shift Alerts', value: '$unresolvedAlerts', caption: '$criticalAlerts critical incidents', icon: Icons.warning_amber_rounded, accent: unresolvedAlerts > 0 ? MsafeColors.criticalRed : MsafeColors.presentGreen),
+          KpiCard(label: 'Shift Avg Risk Index', value: '$avgRisk / 100', caption: '$repeatOffenders repeat offender(s)', icon: Icons.shield_outlined, accent: avgRisk >= 55 ? MsafeColors.nonComplianceAmber : MsafeColors.presentGreen),
+        ],
+      MsafeRole.safetyOfficer => [
+          KpiCard(label: 'Mine PPE Compliance', value: '$rate%', caption: '$compliant cleared · $nonCompliant violations', icon: Icons.verified_user_outlined, accent: rate >= 85 ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber),
+          KpiCard(label: 'Unresolved Alerts', value: '$unresolvedAlerts', caption: '$criticalAlerts critical incidents logged', icon: Icons.notifications_active_outlined, accent: unresolvedAlerts > 0 ? MsafeColors.criticalRed : MsafeColors.presentGreen),
+          KpiCard(label: 'Repeat Offenders', value: '$repeatOffenders', caption: 'Flagged >= 2 gate violations', icon: Icons.report_problem_outlined, accent: repeatOffenders > 0 ? MsafeColors.criticalRed : MsafeColors.presentGreen),
+          KpiCard(label: 'Safety Champions', value: '$champions', caption: 'Zero-violation streak leaders', icon: Icons.emoji_events_outlined, accent: MsafeColors.yellow),
+        ],
+      _ => [
+          KpiCard(label: 'Active Workforce', value: '$activeWorkers / $totalWorkers', caption: 'Registered miners in scope', icon: Icons.engineering_outlined, accent: MsafeColors.cyanAccent),
+          KpiCard(label: 'Mine Compliance Rate', value: '$rate%', caption: '${metrics['total_ppe_scans'] ?? 0} total portal scans', icon: Icons.verified_outlined, accent: rate >= 85 ? MsafeColors.presentGreen : MsafeColors.nonComplianceAmber),
+          KpiCard(label: 'Average Risk Index', value: '$avgRisk / 100', caption: '${analyticsSummary['high_risk_workers_count'] ?? 0} high-risk miners', icon: Icons.analytics_outlined, accent: avgRisk >= 55 ? MsafeColors.nonComplianceAmber : MsafeColors.presentGreen),
+          KpiCard(label: 'Critical & Open Alerts', value: '$criticalAlerts / $unresolvedAlerts', caption: '$champions safety champions active', icon: Icons.warning_rounded, accent: unresolvedAlerts > 0 ? MsafeColors.criticalRed : MsafeColors.presentGreen),
+        ],
+    };
+
+    return Column(
+      children: [
+        KpiGrid(cards: kpis),
+        const SizedBox(height: 14),
+        ResponsiveTwoColumn(
+          left: SectionPanel(
+            title: 'PPE Compliance & 7-Item Breakdown',
+            subtitle: 'Gate verification pass/fail rates per mandatory item',
             child: Column(
               children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(child: ValueBox(label: me.role.idLabel, value: me.id)),
-                    const SizedBox(width: 10),
-                    Expanded(child: ValueBox(label: 'Role', value: me.designation.isNotEmpty ? me.designation : me.role.label)),
-                    const SizedBox(width: 8),
-                    Switch(
-                      value: _onDuty,
-                      activeThumbColor: MsafeColors.cardTeal,
-                      activeTrackColor: MsafeColors.presentGreen,
-                      onChanged: (v) => setState(() => _onDuty = v),
-                    ),
-                  ],
+                ComplianceGaugeChart(
+                  ratePercent: rate,
+                  compliantCount: compliant,
+                  nonCompliantCount: nonCompliant,
+                  subtitle: me.role == MsafeRole.shiftIncharge ? 'Shift Gate Clearance' : 'Mine-Wide Gate Clearance',
                 ),
-                if (isSafety) ...[
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(child: MsafePill(label: 'Create Workers', active: true, onTap: () => context.go('/create/worker'))),
-                      const SizedBox(width: 10),
-                      Expanded(child: MsafePill(label: 'Create Shift In Charge', active: true, onTap: () => context.go('/create/shift-in-charge'))),
-                    ],
-                  ),
-                ],
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    MsafePill(label: 'Alerts', active: true, onTap: () => openAlertsSheet(context)),
-                    MsafePill(label: 'Entry Logs', active: true, onTap: () => openComplianceLogsSheet(context)),
-                    MsafePill(label: 'Risk & Champions', active: true, onTap: () => openPredictiveAnalyticsSheet(context)),
-                  ],
-                ),
+                const SizedBox(height: 18),
+                PpeItemBreakdownChart(items: ppeItems),
               ],
             ),
           ),
-          const SizedBox(height: 14),
-          ReportSearchCard(
-            light: true,
-            placeholder: isSafety ? 'search by id or name or shift' : 'search by id or name',
-            onGenerate: (q) => context.read<MsafeRepository>().generateWorkerCsvReport(q, _period),
-          ),
-          const SizedBox(height: 14),
-          SummaryPanel(
-            light: true,
-            present: active,
-            absent: absent,
-            nonCompliance: nonComp,
-            period: _period,
-            onPeriod: (p) {
-              setState(() => _period = p);
-              _load();
-            },
-            onGenerateCsv: () async {
-              final msg = await context.read<MsafeRepository>().downloadTeamCsvReport(_period);
-              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-            },
-            onGeneratePdf: () async {
-              final type = isSafety ? 'ppe_compliance_statutory' : 'shift_safety_report';
-              final msg = await context.read<MsafeRepository>().downloadStandardPdf(type: type, period: _period);
-              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-            },
-          ),
-          const SizedBox(height: 18),
-          Row(
+          right: Column(
             children: [
-              TextButton(
-                onPressed: () => context.go('${me.role.homeRoute}/profile'),
-                child: const Text('Profile', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold, decoration: TextDecoration.underline)),
+              SectionPanel(
+                title: '7-Day Compliance Trend',
+                subtitle: 'Daily cleared vs. non-compliant scans from ppe_entry_logs',
+                child: DailyTrendBarChart(days: dailyTrend),
               ),
-              TextButton(
-                onPressed: () async {
-                  await context.read<AuthRepository>().logout();
-                  if (context.mounted) context.go('/roles');
-                },
-                child: const Text('Log out', style: TextStyle(color: Colors.black87, decoration: TextDecoration.underline)),
+              const SizedBox(height: 14),
+              SectionPanel(
+                title: 'Predictive Risk Distribution',
+                subtitle: 'Workforce risk tier breakdown (0–100 scale)',
+                child: RiskTierDistributionBar(
+                  high: (analyticsSummary['high_risk_workers_count'] as num?)?.toInt() ?? 0,
+                  moderate: (analyticsSummary['moderate_risk_workers_count'] as num?)?.toInt() ?? 0,
+                  low: (analyticsSummary['low_risk_workers_count'] as num?)?.toInt() ?? 0,
+                  averageScore: avgRisk,
+                ),
               ),
             ],
           ),
-        ],
-      ),
+        ),
+        const SizedBox(height: 14),
+        SectionPanel(
+          title: me.role == MsafeRole.shiftIncharge ? 'Assigned Zone Atmospheric Telemetry' : 'Subterranean Zone Telemetry Grid',
+          subtitle: 'Latest gas (CH4, CO, Smoke) & thermal readings from environment_readings',
+          child: ZoneEnvironmentGrid(zones: visibleZones),
+        ),
+      ],
     );
   }
 }
 
-class StaffProfilePage extends StatefulWidget {
+class StaffProfilePage extends StatelessWidget {
   const StaffProfilePage({super.key});
 
   @override
-  State<StaffProfilePage> createState() => _StaffProfilePageState();
+  Widget build(BuildContext context) => const StaffHomePage(initialTab: 0);
 }
 
-class _StaffProfilePageState extends State<StaffProfilePage> {
-  String _period = 'weekly';
-  Map<String, dynamic>? _teamSummary;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      final res = await context.read<MsafeRepository>().getTeamSummary(_period);
-      if (mounted) setState(() => _teamSummary = res);
-    } catch (_) {}
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final me = context.watch<AuthRepository>().user!;
-    final metrics = _teamSummary?['metrics'] as Map?;
-    final present = metrics?['active_workers_on_duty']?.toString() ?? '–';
-    final total = (metrics?['total_registered_workers'] as num?)?.toInt();
-    final activeInt = (metrics?['active_workers_on_duty'] as num?)?.toInt();
-    final absent = (total != null && activeInt != null) ? '${total - activeInt}' : '–';
-    final nonComp = metrics?['non_compliant_scans']?.toString() ?? '–';
-
-    return MsafeScreenShell(
-      dark: false,
-      floatingActionButton: const ChatbotFab(),
-      child: Column(
-        children: [
-          StaffHeader(name: me.name),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: me.role.idLabel, value: me.id)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Shift', value: me.shift)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'DOB', value: me.dob)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Phone Number', value: me.phone)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Blood Group', value: me.bloodGroup)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Working Area', value: me.workingArea)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                ValueBox(label: 'Address', value: me.address),
-                if (me.role == MsafeRole.safetyOfficer) ...[
-                  const SizedBox(height: 12),
-                  SizedBox(width: double.infinity, child: MsafePill(label: 'Create Workers', active: true, onTap: () => context.go('/create/worker'))),
-                ],
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          SummaryPanel(
-            light: true,
-            present: present,
-            absent: absent,
-            nonCompliance: nonComp,
-            period: _period,
-            onPeriod: (p) {
-              setState(() => _period = p);
-              _load();
-            },
-            onGenerateCsv: () => context.read<MsafeRepository>().downloadTeamCsvReport(_period),
-          ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              TextButton(
-                onPressed: () => context.go(me.role.homeRoute),
-                child: const Text('Home', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold, decoration: TextDecoration.underline)),
-              ),
-              TextButton(
-                onPressed: () async {
-                  await context.read<AuthRepository>().logout();
-                  if (context.mounted) context.go('/roles');
-                },
-                child: const Text('Log out', style: TextStyle(color: Colors.black87, decoration: TextDecoration.underline)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class ManagerPage extends StatefulWidget {
+class ManagerPage extends StatelessWidget {
   const ManagerPage({super.key});
 
   @override
-  State<ManagerPage> createState() => _ManagerPageState();
-}
-
-class _ManagerPageState extends State<ManagerPage> {
-  List<UserProfile> _staff = [];
-  bool _loading = true;
-  String? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  Future<void> _load() async {
-    try {
-      final list = await context.read<MsafeRepository>().getStaffDirectory();
-      if (mounted) setState(() { _staff = list; _loading = false; _error = null; });
-    } catch (e) {
-      if (mounted) setState(() { _loading = false; _error = e.toString(); });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final me = context.watch<AuthRepository>().user!;
-
-    return MsafeScreenShell(
-      dark: false,
-      floatingActionButton: const ChatbotFab(),
-      child: Column(
-        children: [
-          StaffHeader(name: me.name),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Mine Manager ID', value: me.id)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Name', value: me.name)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Role', value: me.designation.isNotEmpty ? me.designation : 'Mine Manager')),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Phone Number', value: me.phone)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'DOB', value: me.dob)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Shift', value: me.shift)),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(child: ValueBox(label: 'Blood Group', value: me.bloodGroup)),
-                    const SizedBox(width: 12),
-                    Expanded(child: ValueBox(label: 'Address', value: me.address)),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Expanded(child: MsafePill(label: 'Create Safety Officer', active: true, onTap: () => context.go('/create/safety-officer'))),
-                    const SizedBox(width: 10),
-                    Expanded(child: MsafePill(label: 'Shift In Charge', active: true, onTap: () => context.go('/create/shift-in-charge'))),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    MsafePill(label: 'Alerts', active: true, onTap: () => openAlertsSheet(context)),
-                    MsafePill(label: 'Entry Logs', active: true, onTap: () => openComplianceLogsSheet(context)),
-                    MsafePill(label: 'Risk & Champions', active: true, onTap: () => openPredictiveAnalyticsSheet(context)),
-                    MsafePill(
-                      label: 'Mine PDF',
-                      active: true,
-                      onTap: () async {
-                        final msg = await context.read<MsafeRepository>().downloadStandardPdf(type: 'mine_operations_summary', period: 'monthly');
-                        if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          GlassCard(
-            radius: 32,
-            plain: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Officers & Shift In Charge', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 8),
-                if (_loading)
-                  const Text('Loading…', style: TextStyle(color: Colors.white70))
-                else if (_error != null)
-                  Text('Could not load staff: $_error', style: const TextStyle(color: Colors.white70))
-                else
-                  ..._staff.where((s) => s.role != MsafeRole.mineManager).map((s) {
-                    return Container(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: Colors.white24))),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(s.name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                              Text(s.shift.isEmpty ? '—' : s.shift, style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                            ],
-                          ),
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.end,
-                            children: [
-                              Text(s.designation.isNotEmpty ? s.designation : s.role.label, style: const TextStyle(color: Colors.white, fontSize: 12)),
-                              Text(s.id, style: const TextStyle(color: Colors.white, fontSize: 12, fontFamily: 'monospace')),
-                            ],
-                          ),
-                        ],
-                      ),
-                    );
-                  }),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton(
-              onPressed: () async {
-                await context.read<AuthRepository>().logout();
-                if (context.mounted) context.go('/roles');
-              },
-              child: const Text('Log out', style: TextStyle(color: Colors.black87, decoration: TextDecoration.underline)),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => const StaffHomePage(initialTab: 0);
 }

@@ -18,11 +18,17 @@ import com.msafe.domain.repo.WorkerRepository;
 import com.msafe.notifications.NotificationService;
 import com.msafe.security.MsafePrincipal;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -238,15 +244,53 @@ public class AnalyticsAndReportsController {
             "temperature_celsius", peakTemp
         ));
 
-        return Map.of(
-            "report_id", "DGMS-AUDIT-" + Long.toString(System.currentTimeMillis(), 36).toUpperCase(),
-            "generated_at", Instant.now().toString(),
-            "filter", Map.of("zone", zone == null ? "all" : zone, "shift", shift == null ? "all" : shift, "period", period == null ? "all" : period),
-            "metrics", metrics,
-            "zone_breakdown", zoneBreakdown,
-            "recent_alerts", alerts.stream().limit(10).toList(),
-            "workers_audit", rosterAudit
+        List<Map<String, Object>> ppeItemBreakdown = List.of(
+            itemStats("Helmet", ppeLogs, PpeEntryLogEntity::isHelmet),
+            itemStats("High-Vis Vest", ppeLogs, PpeEntryLogEntity::isVest),
+            itemStats("Gloves", ppeLogs, PpeEntryLogEntity::isGloves),
+            itemStats("Safety Boots", ppeLogs, PpeEntryLogEntity::isBoots),
+            itemStats("Cap Lamp", ppeLogs, PpeEntryLogEntity::isCapLamp),
+            itemStats("Gas Detector", ppeLogs, PpeEntryLogEntity::isGasDetector),
+            itemStats("Self-Rescuer", ppeLogs, PpeEntryLogEntity::isSelfRescuer)
         );
+
+        DateTimeFormatter dayLabelFmt = DateTimeFormatter.ofPattern("MMM dd", Locale.US);
+        LocalDate today = LocalDate.now(ZoneOffset.UTC);
+        List<Map<String, Object>> dailyTrend = new ArrayList<>();
+        for (int i = 6; i >= 0; i--) {
+            LocalDate day = today.minusDays(i);
+            long dayOk = ppeLogs.stream()
+                .filter(p -> LocalDate.ofInstant(p.getScannedAt(), ZoneOffset.UTC).equals(day) && p.isCompliant())
+                .count();
+            long dayBad = ppeLogs.stream()
+                .filter(p -> LocalDate.ofInstant(p.getScannedAt(), ZoneOffset.UTC).equals(day) && !p.isCompliant())
+                .count();
+            dailyTrend.add(Map.of(
+                "date", day.toString(),
+                "label", day.format(dayLabelFmt),
+                "compliant", dayOk,
+                "non_compliant", dayBad
+            ));
+        }
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("report_id", "DGMS-AUDIT-" + Long.toString(System.currentTimeMillis(), 36).toUpperCase());
+        response.put("generated_at", Instant.now().toString());
+        response.put("filter", Map.of("zone", zone == null ? "all" : zone, "shift", shift == null ? "all" : shift, "period", period == null ? "all" : period));
+        response.put("metrics", metrics);
+        response.put("ppe_item_breakdown", ppeItemBreakdown);
+        response.put("daily_trend", dailyTrend);
+        response.put("zone_breakdown", zoneBreakdown);
+        response.put("recent_alerts", alerts.stream().limit(10).toList());
+        response.put("workers_audit", rosterAudit);
+        return response;
+    }
+
+    private Map<String, Object> itemStats(String label, List<PpeEntryLogEntity> logs, Predicate<PpeEntryLogEntity> check) {
+        long passed = logs.stream().filter(check).count();
+        long failed = logs.size() - passed;
+        long rate = logs.isEmpty() ? 100 : Math.round((passed * 100.0) / logs.size());
+        return Map.of("item", label, "passed", passed, "failed", failed, "rate", rate);
     }
 
     private List<WorkerEntity> visibleWorkers(MsafePrincipal principal) {

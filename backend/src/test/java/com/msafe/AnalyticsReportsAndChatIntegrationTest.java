@@ -118,26 +118,41 @@ class AnalyticsReportsAndChatIntegrationTest {
     }
 
     @Test
-    void ragChatbotAnswersSopsAndGeneratesRoleScopedPdf() throws Exception {
+    void ragChatbotIsSupervisorOnlyAndGeneratesRoleScopedPdf() throws Exception {
         String officerToken = login("safety_officer", "SO001");
+        String inchargeToken = login("shift_incharge", "SI001");
         String workerToken = login("mine_worker", "W001");
 
-        // SOP retrieval via BM25
+        // Workers are denied chatbot access
         mockMvc.perform(post("/api/chat")
                 .header("Authorization", "Bearer " + workerToken)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"message\":\"What are the methane alert limits?\"}"))
+            .andExpect(status().isForbidden());
+
+        // Shift In-Charge can query SOPs via BM25
+        mockMvc.perform(post("/api/chat")
+                .header("Authorization", "Bearer " + inchargeToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"message\":\"What are the methane alert limits?\"}"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.mode").value("retrieval"))
             .andExpect(jsonPath("$.sources").isNotEmpty());
 
-        // Worker cannot generate statutory register
+        // Shift In-Charge cannot generate statutory register
         mockMvc.perform(post("/api/chat")
-                .header("Authorization", "Bearer " + workerToken)
+                .header("Authorization", "Bearer " + inchargeToken)
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("{\"message\":\"generate the statutory PPE register for this month\"}"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.report").doesNotExist());
+
+        // Summary includes 7-item PPE breakdown and 7-day trend
+        mockMvc.perform(get("/api/reports/summary?period=monthly")
+                .header("Authorization", "Bearer " + officerToken))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.ppe_item_breakdown.length()").value(7))
+            .andExpect(jsonPath("$.daily_trend.length()").value(7));
 
         // Safety Officer generates statutory PPE PDF report and downloads it
         MvcResult chatRes = mockMvc.perform(post("/api/chat")
@@ -160,9 +175,14 @@ class AnalyticsReportsAndChatIntegrationTest {
         byte[] pdfBytes = pdfRes.getResponse().getContentAsByteArray();
         assertThat(new String(pdfBytes, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
 
-        // Worker cannot download officer's PDF report
+        // Worker cannot download officer's PDF report (403 Forbidden)
         mockMvc.perform(get("/api/chat/reports/" + reportId + "/pdf")
                 .header("Authorization", "Bearer " + workerToken))
+            .andExpect(status().isForbidden());
+
+        // Shift In-Charge cannot download another user's PDF report (404 Not Found)
+        mockMvc.perform(get("/api/chat/reports/" + reportId + "/pdf")
+                .header("Authorization", "Bearer " + inchargeToken))
             .andExpect(status().isNotFound());
     }
 }
